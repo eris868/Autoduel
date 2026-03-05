@@ -1,0 +1,524 @@
+-- DRAGY’S AUTODUEL + FAST INSTA GRAB (range 20, 0.2s hold)
+-- Erishoxhae7 is whitelisted (no kick/attempt limit)
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local PlayerGui = player:WaitForChild("PlayerGui")
+
+-- WHITELIST
+local WHITELISTED_USER = "Erishoxhae7"
+
+-- CONFIG
+local CONFIG = {
+    AUTO_STEAL_NEAREST = false,
+}
+
+local AUTO_STEAL_PROX_RADIUS = 20
+local STEAL_HOLD_DURATION    = 0.2
+
+-- ANIMAL STEAL SYSTEM (instant steal for everyone, whitelisted user is just marked)
+
+local AnimalsData = require(ReplicatedStorage:WaitForChild("Datas"):WaitForChild("Animals"))
+
+local allAnimalsCache    = {}
+local PromptMemoryCache  = {}
+local InternalStealCache = {}
+
+local IsStealing = false
+local StealProgress = 0
+
+local circleParts = {}
+local CIRCLE_RADIUS  = AUTO_STEAL_PROX_RADIUS
+local PART_THICKNESS = 0.4
+local PART_HEIGHT    = 0.25
+local PART_COLOR     = Color3.fromRGB(0, 255, 170)
+local PartsCount     = 72
+
+local stealConnection    = nil
+
+local function getHRP()
+    local char = player.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso")
+end
+
+local function isMyBase(plotName)
+    local plot = workspace.Plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if not sign then return false end
+    local yourBase = sign:FindFirstChild("YourBase")
+    return yourBase and yourBase:IsA("BillboardGui") and yourBase.Enabled
+end
+
+local function scanSinglePlot(plot)
+    if not plot or not plot:IsA("Model") then return end
+
+    local podiums = plot:FindFirstChild("AnimalPodiums")
+    if not podiums then return end
+
+    for _, podium in ipairs(podiums:GetChildren()) do
+        if podium:IsA("Model") and podium:FindFirstChild("Base") then
+            local animalName = "Unknown"
+            local spawn = podium.Base:FindFirstChild("Spawn")
+            if spawn then
+                for _, child in ipairs(spawn:GetChildren()) do
+                    if child:IsA("Model") and child.Name ~= "PromptAttachment" then
+                        animalName = child.Name
+                        local info = AnimalsData[animalName]
+                        if info and info.DisplayName then animalName = info.DisplayName end
+                        break
+                    end
+                end
+            end
+
+            table.insert(allAnimalsCache, {
+                name          = animalName,
+                plot          = plot.Name,
+                slot          = podium.Name,
+                worldPosition = podium:GetPivot().Position,
+                uid           = plot.Name .. "_" .. podium.Name,
+            })
+        end
+    end
+end
+
+local function initializeScanner()
+    task.wait(1.5)
+    local plots = workspace:WaitForChild("Plots", 8)
+    if not plots then return end
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plot:IsA("Model") then scanSinglePlot(plot) end
+    end
+
+    plots.ChildAdded:Connect(function(plot)
+        if plot:IsA("Model") then task.wait(0.4) scanSinglePlot(plot) end
+    end)
+
+    task.spawn(function()
+        while task.wait(4) do
+            allAnimalsCache = {}
+            for _, plot in ipairs(plots:GetChildren()) do
+                if plot:IsA("Model") then scanSinglePlot(plot) end
+            end
+        end
+    end)
+end
+
+local function findProximityPromptForAnimal(animalData)
+    if PromptMemoryCache[animalData.uid] and PromptMemoryCache[animalData.uid].Parent then
+        return PromptMemoryCache[animalData.uid]
+    end
+
+    local plot = workspace.Plots:FindFirstChild(animalData.plot)   if not plot then return end
+    local podiums = plot:FindFirstChild("AnimalPodiums")           if not podiums then return end
+    local podium = podiums:FindFirstChild(animalData.slot)         if not podium then return end
+    local base = podium:FindFirstChild("Base")                     if not base then return end
+    local spawn = base:FindFirstChild("Spawn")                     if not spawn then return end
+    local attach = spawn:FindFirstChild("PromptAttachment")        if not attach then return end
+
+    for _, p in ipairs(attach:GetChildren()) do
+        if p:IsA("ProximityPrompt") then
+            PromptMemoryCache[animalData.uid] = p
+            return p
+        end
+    end
+    return nil
+end
+
+local function shouldSteal(animalData)
+    local hrp = getHRP()
+    if not hrp or not animalData.worldPosition then return false end
+    return (hrp.Position - animalData.worldPosition).Magnitude <= AUTO_STEAL_PROX_RADIUS
+end
+
+local function buildStealCallbacks(prompt)
+    if InternalStealCache[prompt] then return end
+    local data = {hold = {}, trigger = {}, ready = true}
+
+    local ok1, conns = pcall(getconnections, prompt.PromptButtonHoldBegan)
+    if ok1 then
+        for _, c in conns do
+            if type(c.Function) == "function" then table.insert(data.hold, c.Function) end
+        end
+    end
+
+    local ok2, conns2 = pcall(getconnections, prompt.Triggered)
+    if ok2 then
+        for _, c in conns2 do
+            if type(c.Function) == "function" then table.insert(data.trigger, c.Function) end
+        end
+    end
+
+    if #data.hold > 0 or #data.trigger > 0 then
+        InternalStealCache[prompt] = data
+    end
+end
+
+local function executeSteal(prompt, animalData)
+    local data = InternalStealCache[prompt]
+    if not data or not data.ready then return false end
+
+    data.ready = false
+    IsStealing = true
+    StealProgress = 0
+
+    task.spawn(function()
+        for _, f in data.hold do task.spawn(f) end
+
+        local start = tick()
+        while tick() - start < STEAL_HOLD_DURATION do
+            StealProgress = (tick() - start) / STEAL_HOLD_DURATION
+            task.wait()
+        end
+        StealProgress = 1
+
+        for _, f in data.trigger do task.spawn(f) end
+
+        task.wait(0.08)
+        data.ready = true
+        IsStealing = false
+    end)
+
+    return true
+end
+
+local function attemptSteal(prompt, animalData)
+    if not prompt or not prompt.Parent then return end
+    buildStealCallbacks(prompt)
+    if not InternalStealCache[prompt] then return end
+    executeSteal(prompt, animalData)
+end
+
+local function getNearestAnimal()
+    local hrp = getHRP()
+    if not hrp then return nil end
+
+    local best, bestDist = nil, math.huge
+    for _, a in allAnimalsCache do
+        local d = (hrp.Position - a.worldPosition).Magnitude
+        if d < bestDist then bestDist = d best = a end
+    end
+    return best
+end
+
+local function autoStealLoop()
+    if stealConnection then stealConnection:Disconnect() end
+
+    stealConnection = RunService.Heartbeat:Connect(function()
+        if not CONFIG.AUTO_STEAL_NEAREST or IsStealing then return end
+
+        local target = getNearestAnimal()
+        if not target or not shouldSteal(target) then return end
+
+        local prompt = PromptMemoryCache[target.uid] or findProximityPromptForAnimal(target)
+        if prompt then attemptSteal(prompt, target) end
+    end)
+end
+
+-- CIRCLE
+
+local function createCircle()
+    for _, p in circleParts do p:Destroy() end
+    circleParts = {}
+
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local points = {}
+    for i = 0, PartsCount-1 do
+        local ang = math.rad(i * 360 / PartsCount)
+        table.insert(points, Vector3.new(math.cos(ang)*CIRCLE_RADIUS, 0, math.sin(ang)*CIRCLE_RADIUS))
+    end
+
+    for i = 1, #points do
+        local a = points[i]
+        local b = points[(i % #points)+1]
+        local mid = (a + b)/2
+        local size = (b - a).Magnitude
+
+        local part = Instance.new("Part")
+        part.Anchored      = true
+        part.CanCollide    = false
+        part.Transparency  = 0.35
+        part.Color         = PART_COLOR
+        part.Material      = Enum.Material.Neon
+        part.Size          = Vector3.new(size, PART_HEIGHT, PART_THICKNESS)
+        part.CFrame        = CFrame.new(root.Position + mid, root.Position + mid + (b - a)) * CFrame.Angles(0, math.pi/2, 0)
+        part.Parent        = workspace
+        table.insert(circleParts, part)
+    end
+end
+
+local function updateCircle()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local points = {}
+    for i = 0, PartsCount-1 do
+        local ang = math.rad(i * 360 / PartsCount)
+        table.insert(points, Vector3.new(math.cos(ang)*CIRCLE_RADIUS, 0, math.sin(ang)*CIRCLE_RADIUS))
+    end
+
+    for i, part in ipairs(circleParts) do
+        local next = (i % #points) + 1
+        local a = points[i]
+        local b = points[next]
+        local mid = (a + b)/2
+        part.Position = root.Position + mid
+        part.CFrame = CFrame.lookAt(part.Position, root.Position + mid + (b - a)) * CFrame.Angles(0, math.pi/2, 0)
+    end
+end
+
+local circleConn
+local function startCircle()
+    if circleConn then circleConn:Disconnect() end
+    createCircle()
+    circleConn = RunService.Heartbeat:Connect(updateCircle)
+end
+
+player.CharacterAdded:Connect(function() task.delay(0.6, startCircle) end)
+if player.Character then task.delay(0.6, startCircle) end
+
+-- AUTOGRAB UI
+
+local grabGui = Instance.new("ScreenGui")
+grabGui.Name = "DragyGrabUI"
+grabGui.ResetOnSpawn = false
+grabGui.DisplayOrder = 9999
+grabGui.Parent = PlayerGui
+
+local grabTitle = Instance.new("TextLabel", grabGui)
+grabTitle.Size = UDim2.new(0, 280, 0, 40)
+grabTitle.Position = UDim2.new(0, 15, 0, 10)
+grabTitle.BackgroundTransparency = 1
+grabTitle.Text = "DRAGY HUB"
+grabTitle.Font = Enum.Font.GothamBlack
+grabTitle.TextSize = 28
+grabTitle.TextColor3 = Color3.fromRGB(0, 255, 200)
+
+local grabBtnFrame = Instance.new("Frame", grabGui)
+grabBtnFrame.Size = UDim2.new(0, 160, 0, 50)
+grabBtnFrame.Position = UDim2.new(0, 15, 0, 60)
+grabBtnFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+grabBtnFrame.BorderSizePixel = 0
+
+Instance.new("UICorner", grabBtnFrame).CornerRadius = UDim.new(0,10)
+
+local grabButton = Instance.new("TextButton", grabBtnFrame)
+grabButton.Size = UDim2.new(1, -10, 1, -10)
+grabButton.Position = UDim2.new(0,5,0,5)
+grabButton.BackgroundColor3 = Color3.fromRGB(255,180,60)
+grabButton.Text = "INSTA GRAB: OFF"
+grabButton.Font = Enum.Font.GothamBold
+grabButton.TextSize = 16
+grabButton.TextColor3 = Color3.new(0.1,0.1,0.1)
+
+Instance.new("UICorner", grabButton).CornerRadius = UDim.new(0,8)
+
+grabButton.MouseButton1Click:Connect(function()
+    CONFIG.AUTO_STEAL_NEAREST = not CONFIG.AUTO_STEAL_NEAREST
+    if CONFIG.AUTO_STEAL_NEAREST then
+        grabButton.Text = "INSTA GRAB: ON"
+        grabButton.BackgroundColor3 = Color3.fromRGB(60, 255, 140)
+    else
+        grabButton.Text = "INSTA GRAB: OFF"
+        grabButton.BackgroundColor3 = Color3.fromRGB(255,180,60)
+    end
+end)
+
+-- AUTODUEL — YOUR EXACT ORIGINAL CODE
+
+local VELOCITY_SPEED = 58.37
+local SECOND_PHASE_SPEED = 29.4
+local JUMP_VELOCITY = 50
+
+local path1 = {
+    {pos = Vector3.new(-470.6, -5.9, 34.4)},
+    {pos = Vector3.new(-484.2, -3.9, 21.4)},
+    {pos = Vector3.new(-475.6, -5.8, 29.3)},
+    {pos = Vector3.new(-473.4, -5.9, 111)}
+}
+
+local path2 = {
+    {pos = Vector3.new(-474.7, -5.9, 91.0)},
+    {pos = Vector3.new(-483.4, -3.9, 97.3)},
+    {pos = Vector3.new(-474.7, -5.9, 91.0)},
+    {pos = Vector3.new(-476.1, -5.5, 25.4)}
+}
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoDuelGui_Small"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.fromOffset(220, 150)
+mainFrame.Position = UDim2.new(0.5, -110, 0.5, -75)
+mainFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = gui
+mainFrame.Active = true
+mainFrame.Draggable = true
+
+local uiCorner = Instance.new("UICorner", mainFrame)
+uiCorner.CornerRadius = UDim.new(0, 10)
+
+local uiStroke = Instance.new("UIStroke", mainFrame)
+uiStroke.Thickness = 2.5
+uiStroke.Color = Color3.fromRGB(140, 0, 255)
+uiStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Parent = mainFrame
+title.Size = UDim2.new(1, 0, 0, 30)
+title.BackgroundTransparency = 1
+title.Text = "AUTO DUEL"
+title.TextColor3 = Color3.fromRGB(140, 0, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 12
+title.TextWrapped = true
+
+local function createStyledButton(text, yPos)
+    local btnFrame = Instance.new("Frame")
+    btnFrame.Size = UDim2.new(0.85, 0, 0, 45)
+    btnFrame.Position = UDim2.new(0.075, 0, 0, yPos)
+    btnFrame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
+    btnFrame.Parent = mainFrame
+    
+    local btnCorner = Instance.new("UICorner", btnFrame)
+    btnCorner.CornerRadius = UDim.new(0, 8)
+    
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = text
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.Parent = btnFrame
+    
+    return btn, btnFrame
+end
+
+local btnRight, frameRight = createStyledButton("AUTO RIGHT", 40)
+local btnLeft, frameLeft = createStyledButton("AUTO LEFT", 92)
+
+local function updateVisuals(activeBtn, activeFrame, isOn)
+    if isOn then
+        activeFrame.BackgroundColor3 = Color3.fromRGB(40, 45, 60)
+        activeBtn.TextColor3 = Color3.fromRGB(140, 0, 255)
+    else
+        activeFrame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
+        activeBtn.TextColor3 = Color3.new(1, 1, 1)
+    end
+end
+
+local active = false
+local t1, t2 = false, false
+
+local function stopAll()
+    active = false
+    local char = player.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        char.HumanoidRootPart.AssemblyLinearVelocity = Vector3.zero
+    end
+end
+
+local function moveToPoint(hrp, target, speed)
+    local conn
+    conn = RunService.Heartbeat:Connect(function()
+        if not active then
+            conn:Disconnect()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            return
+        end
+        local pos = hrp.Position
+        local dir = Vector3.new(target.X, pos.Y, target.Z) - pos
+        if dir.Magnitude <= 2 then
+            conn:Disconnect()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            return
+        end
+        hrp.AssemblyLinearVelocity = Vector3.new(dir.Unit.X*speed, hrp.AssemblyLinearVelocity.Y, dir.Unit.Z*speed)
+    end)
+    while active and (Vector3.new(hrp.Position.X,0,hrp.Position.Z) - Vector3.new(target.X,0,target.Z)).Magnitude > 2 do
+        RunService.Heartbeat:Wait()
+    end
+end
+
+local function runPath(path)
+    local char = player.Character or player.CharacterAdded:Wait()
+    local hrp = char:WaitForChild("HumanoidRootPart")
+    for i, point in ipairs(path) do
+        if not active then return end
+        local speed = i > 2 and SECOND_PHASE_SPEED or VELOCITY_SPEED
+        moveToPoint(hrp, point.pos, speed)
+        if i == 2 and active then
+            hrp.AssemblyLinearVelocity = Vector3.new(hrp.AssemblyLinearVelocity.X, JUMP_VELOCITY, hrp.AssemblyLinearVelocity.Z)
+            task.wait(0.35)
+        end
+        if i == 1 or i == 3 or i == 4 then task.wait(0.01) end
+    end
+end
+
+local function startPath(path)
+    active = true
+    task.spawn(function()
+        while active do
+            runPath(path)
+            task.wait(0.1)
+        end
+    end)
+end
+
+btnRight.MouseButton1Click:Connect(function()
+    t1 = not t1
+    t2 = false
+    updateVisuals(btnRight, frameRight, t1)
+    updateVisuals(btnLeft, frameLeft, false)
+    stopAll()
+    if t1 then startPath(path1) end
+end)
+
+btnLeft.MouseButton1Click:Connect(function()
+    t2 = not t2
+    t1 = false
+    updateVisuals(btnLeft, frameLeft, t2)
+    updateVisuals(btnRight, frameRight, false)
+    stopAll()
+    if t2 then startPath(path2) end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.RightControl then
+        gui.Enabled = not gui.Enabled
+    elseif input.KeyCode == Enum.KeyCode.E then
+        t1 = not t1
+        t2 = false
+        updateVisuals(btnRight, frameRight, t1)
+        updateVisuals(btnLeft, frameLeft, false)
+        stopAll()
+        if t1 then startPath(path1) end
+    elseif input.KeyCode == Enum.KeyCode.Q then
+        t2 = not t2
+        t1 = false
+        updateVisuals(btnLeft, frameLeft, t2)
+        updateVisuals(btnRight, frameRight, false)
+        stopAll()
+        if t2 then startPath(path2) end
+    end
+end)
+
+-- INIT
+
+initializeScanner()
+autoStealLoop()
